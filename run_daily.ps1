@@ -55,12 +55,39 @@ if (-not (Test-Path $python)) {
 
 Write-Log "[$stamp] Skill Gap Tracker 시작"
 
+# 이 PC는 모던 대기(S0) 절전을 쓴다. 실행 시각에 깨워도 화면이 꺼진 채로는 일반 프로그램이
+# 멈추고 다시 잠든다. 2026-12-01: 10:34에 작업이 시작됐는데 로그는 10:55에야 써졌고,
+# 그때 무선 연결이 없어 세 소스가 모두 주소 조회에 실패했다.
+# 그래서 실행하는 동안 시스템이 잠들지 않게 Windows 에 요청하고, 연결을 기다린 뒤 시작한다.
+Add-Type -Namespace JobGap -Name Power -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);
+'@
+$ES_CONTINUOUS = [uint32]'0x80000000'
+$ES_SYSTEM_REQUIRED = [uint32]'0x00000001'
+[JobGap.Power]::SetThreadExecutionState($ES_CONTINUOUS -bor $ES_SYSTEM_REQUIRED) | Out-Null
+
+# 연결은 최대 5분 기다린다. 실행 자체가 20분 가까이 걸려 30분 제한 안에 들어와야 한다.
+$netDeadline = (Get-Date).AddMinutes(5)
+$waited = $false
+while ($true) {
+    try { [System.Net.Dns]::GetHostAddresses('api.notion.com') | Out-Null; break }
+    catch {
+        if ((Get-Date) -ge $netDeadline) { Write-Log "[$(Get-Date -Format 'HH:mm:ss')] 5분 기다려도 인터넷 연결이 없습니다"; break }
+        $waited = $true
+        Start-Sleep -Seconds 15
+    }
+}
+if ($waited) { Write-Log "[$(Get-Date -Format 'HH:mm:ss')] 인터넷 연결을 기다린 뒤 시작합니다" }
+
 # stdout·stderr 를 함께 남긴다. Notion 키 누락 같은 경고가 stderr 로 나가는데,
 # 그것만 놓치면 왜 결과가 비었는지 알 수 없다.
 # -u 는 출력을 모아 두지 않고 바로 쓴다. 30분 제한으로 강제 종료된 날 모아 둔 출력이
 # 사라져 어디서 멈췄는지 알 수 없었다(2026-11-11).
 & cmd.exe /c "`"$python`" -u run.py >> `"$logFile`" 2>&1"
 $code = $LASTEXITCODE
+
+# 잠들지 않게 해 달라는 요청을 거둔다.
+[JobGap.Power]::SetThreadExecutionState($ES_CONTINUOUS) | Out-Null
 
 Write-Log "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] 종료 코드 $code"
 
