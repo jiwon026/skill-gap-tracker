@@ -1,4 +1,4 @@
-﻿# Skill Gap Tracker 일일 실행 래퍼. 작업 스케줄러가 이 파일을 부른다.
+﻿# Skill Gap Tracker 정기 실행 래퍼. 작업 스케줄러가 이 파일을 부른다.
 #
 # 스케줄러가 직접 python.exe 를 부르지 않고 래퍼를 두는 이유는 세 가지다.
 #   - 실패했을 때 볼 수 있는 로그가 남아야 한다. 스케줄러는 종료 코드만 알려준다.
@@ -11,6 +11,9 @@
 # 콘솔 코덱으로 디코딩해 한글이 뭉개진다. cmd 리다이렉션으로 파이썬이
 # 파일에 직접 쓰게 하면 둘 다 발생하지 않는다.
 
+# 도는 요일. install_schedule.ps1 이 예약한 요일과 같은 값을 넘긴다.
+param([string]$Days = 'Tuesday,Friday')
+
 $root = Split-Path -Parent $MyInvocation.MyCommand.Definition
 Set-Location $root
 
@@ -20,21 +23,27 @@ New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $utf8 = New-Object System.Text.UTF8Encoding($false)   # BOM 없이
 
 # 스케줄러는 정해진 시각 말고도 로그인, 절전 해제 때 이 파일을 부른다(놓친 실행 따라잡기).
-# 그래서 하루에 여러 번 불릴 수 있고, 오늘 성공한 실행이 있으면 로그도 남기지 않고
-# 끝낸다. 실패한 실행은 세지 않는다. 다음 기회에 다시 돌아야 하기 때문이다.
+# 그래서 정해진 요일이 아닌 날에도 불린다. 가장 최근 실행 요일(오늘 포함)부터 지금까지
+# 성공한 실행이 있으면 로그도 남기지 않고 끝낸다. 화요일 실행을 놓쳤을 때만 수요일이나
+# 목요일에 따라잡는다. 실패한 실행은 세지 않는다. 다음 기회에 다시 돌아야 하기 때문이다.
 #
-# 주말에는 돌지 않는다. 주말에 새로 올라오는 공고가 거의 없어서다. 평일 트리거만으로는
-# 막히지 않는다. 로그인, 절전 해제 트리거는 요일을 가리지 않고 이 파일을 부른다.
-# 월요일 실행이 주말 사이에 바뀐 것(새 공고, 마감)을 한 번에 따라잡는다.
+# 주말에는 따라잡지 않는다. 주말에 새로 올라오는 공고가 거의 없어서다. 금요일 실행을
+# 놓치면 월요일에 따라잡는다.
 $weekday = (Get-Date).DayOfWeek
 if ($weekday -eq 'Saturday' -or $weekday -eq 'Sunday') {
     exit 0
 }
 
-$today = Get-Date -Format 'yyyy-MM-dd'
-$doneToday = Get-ChildItem -Path $logDir -Filter "${today}_*.log" -ErrorAction SilentlyContinue |
+$runDays = $Days -split ',' | ForEach-Object { $_.Trim() }
+$due = (Get-Date).Date
+for ($i = 0; $i -lt 6 -and $runDays -notcontains "$($due.DayOfWeek)"; $i++) {
+    $due = $due.AddDays(-1)
+}
+$dueName = $due.ToString('yyyy-MM-dd')
+$done = Get-ChildItem -Path $logDir -Filter '*.log' -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -ge $dueName } |
     Where-Object { [System.IO.File]::ReadAllText($_.FullName, $utf8) -match '종료 코드 0\s*$' }
-if ($doneToday) {
+if ($done) {
     exit 0
 }
 
