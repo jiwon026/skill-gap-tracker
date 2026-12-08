@@ -8,6 +8,7 @@
 여기서 지키는 것은 계층 자체가 아니라 조립 순서다.
 """
 import re
+import urllib.error
 from datetime import date
 
 import pytest
@@ -1173,7 +1174,7 @@ class TestCollectSurvivesABadSource:
         modules = [self._module("broken", broken), self._module("healthy", healthy)]
         monkeypatch.setattr(run, "_local_sources", lambda: modules)
 
-        postings, complete = run.collect("2026-11-09", "2026-11-09T10:30:00+09:00")
+        postings, complete, _ = run.collect("2026-11-09", "2026-11-09T10:30:00+09:00")
 
         assert calls == ["healthy"]
         assert postings == ()
@@ -1202,3 +1203,76 @@ class TestPublishSurvivesAFailedRetire:
 
         assert called == [{"created": 1, "run_date": "2026-11-09"}]
         assert "Notion 500" in capsys.readouterr().err
+
+
+class TestExitCode:
+    """연결이 끊긴 실행은 실패로 끝나야 다음 기회에 다시 돈다(2026-12-08).
+
+    래퍼는 종료 코드 0 인 실행이 있으면 그날은 더 돌지 않는다. 수집 도중 인터넷이
+    끊겨 Notion 에 한 건도 못 올린 실행이 0 으로 끝나 재시도가 없었다.
+    """
+
+    def _main(self, monkeypatch, tmp_path, *, disconnected=False, published=True):
+        calls = []
+        rows = (posting("1", "데이터 분석가", "<p>SQL</p>"),)
+        monkeypatch.setattr(run, "ROOT", tmp_path)
+        monkeypatch.setattr(run, "missing_personal_configs", lambda: [])
+        monkeypatch.setattr(run, "collect", lambda *a: (rows, frozenset(), disconnected))
+        monkeypatch.setattr(run, "_local_sources", lambda: [])
+        monkeypatch.setattr(run, "analyze", lambda *a, **k: ())
+        monkeypatch.setattr(run, "attach_company_sizes", lambda analyzed, **k: analyzed)
+        monkeypatch.setattr(run, "publish", lambda *a, **k: calls.append("publish") or published)
+        monkeypatch.setattr(run, "collect_experiments", lambda *a: calls.append("experiments"))
+        return run.main(), calls
+
+    def test_a_clean_run_succeeds(self, monkeypatch, tmp_path):
+        assert self._main(monkeypatch, tmp_path)[0] == 0
+
+    @pytest.mark.parametrize("broken", [{"disconnected": True}, {"published": False}])
+    def test_a_broken_run_finishes_every_step_but_fails(self, monkeypatch, tmp_path, broken):
+        code, calls = self._main(monkeypatch, tmp_path, **broken)
+        assert code == 1
+        assert calls == ["publish", "experiments"]
+
+    @pytest.mark.parametrize("error, expected", [
+        (urllib.error.URLError("getaddrinfo failed"), True),
+        (ConnectionResetError("끊김"), True),
+        (TimeoutError("시간 초과"), True),
+        (urllib.error.HTTPError("u", 503, "점검", {}, None), False),
+        (OSError("HTTP 429"), False),
+        (ValueError("JSON 아님"), False),
+    ])
+    def test_only_a_lost_connection_asks_for_a_retry(self, monkeypatch, error, expected):
+        """서버가 거절한 날 다시 돌면 거절한 서버를 또 두드리게 된다."""
+        from types import SimpleNamespace
+
+        def fetch(spec, cache_path):
+            raise error
+
+        module = SimpleNamespace(__name__="collect.local.board", DEFAULT_SPEC="spec", fetch_payload=fetch)
+        monkeypatch.setattr(run, "_local_sources", lambda: [module])
+        assert run.collect("2026-12-08", "2026-12-08T13:00:00+09:00")[2] is expected
+
+    @pytest.mark.parametrize("counts, retire_fails, expected", [
+        (dict(created=1, updated=2, failed=0), False, True),
+        (dict(created=0, updated=0, failed=4), False, False),
+        (dict(created=0, updated=3, failed=1), False, True),
+        (dict(created=1, updated=2, failed=0), True, False),
+    ])
+    def test_publish_reports_whether_notion_was_reached(self, monkeypatch, counts, retire_fails, expected):
+        """한 행만 계속 거절당하는 날까지 실패로 보면 매번 다시 돈다."""
+        from report.notion import RetireResult, SyncResult
+
+        class FakeSync:
+            def push(self, rows, names, *, featured_skills=()):
+                return SyncResult(**counts)
+
+            def retire(self, **kwargs):
+                if retire_fails:
+                    raise OSError("getaddrinfo failed")
+                return RetireResult(excluded=0, closed=0, unchanged=0, skipped=0, failed=0)
+
+        monkeypatch.setattr(run.NotionSync, "from_env", classmethod(lambda cls: FakeSync()))
+        monkeypatch.setattr(run, "publish_dashboard", lambda rows, **kw: None)
+        ok = run.publish((), collected=set(), complete_sources=frozenset(), run_date="2026-12-08")
+        assert ok is expected

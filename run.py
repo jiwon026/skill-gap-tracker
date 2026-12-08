@@ -15,6 +15,7 @@ import os
 import pkgutil
 import sys
 import time
+import urllib.error
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -154,8 +155,19 @@ def _complete_sources(
     )
 
 
-def collect(run_date: str, fetched_at: str) -> tuple[tuple[Posting, ...], frozenset[str]]:
-    """공고와, 목록이 완전하게 수집된 소스 집합을 함께 돌려준다."""
+def _lost_connection(exc: Exception) -> bool:
+    """내 쪽 연결이 끊긴 실패인가. 서버가 거절한 것(429, 503)은 아니다.
+
+    연결이 끊긴 날은 다시 돌면 되지만, 거절당한 날 다시 돌면 서버를 또 두드린다.
+    """
+    if isinstance(exc, urllib.error.HTTPError):
+        return False
+    return isinstance(exc, (urllib.error.URLError, ConnectionError, TimeoutError))
+
+
+def collect(run_date: str, fetched_at: str) -> tuple[tuple[Posting, ...], frozenset[str], bool]:
+    """(공고, 목록이 완전하게 수집된 소스, 연결이 끊겨 통째로 놓친 소스가 있는지)."""
+    disconnected = False
     collected: list[Posting] = []
     outcomes: list[tuple[str, bool, int]] = []
 
@@ -168,6 +180,7 @@ def collect(run_date: str, fetched_at: str) -> tuple[tuple[Posting, ...], frozen
         except (OSError, ValueError) as exc:
             print(f"  ! {label}: 수집 실패, 건너뜁니다 — {exc}", file=sys.stderr)
             outcomes.append((name, False, 0))
+            disconnected = disconnected or _lost_connection(exc)
             continue
         result = module.parse_board(payload, module.DEFAULT_SPEC, fetched_at=fetched_at)
         # 목록을 끝까지 못 봤으면 '없음'을 마감으로 믿을 수 없다.
@@ -175,7 +188,7 @@ def collect(run_date: str, fetched_at: str) -> tuple[tuple[Posting, ...], frozen
         collected.extend(result.postings)
         _report_source(label, result)
 
-    return _dedupe(collected), _complete_sources(outcomes, _exhaustive(local_modules))
+    return _dedupe(collected), _complete_sources(outcomes, _exhaustive(local_modules)), disconnected
 
 
 def _fetch_local(module: ModuleType, cache_path: Path) -> Mapping[str, Any]:
@@ -430,7 +443,12 @@ def publish(
     collected: Iterable[str],
     complete_sources: frozenset[str],
     run_date: str,
-) -> None:
+) -> bool:
+    """Notion 에 올린다. 공고를 한 건도 못 올렸거나 공고 현황을 못 바꿨으면 False.
+
+    일부 행만 실패한 것은 True 다. 한 행이 계속 거절당하는 날까지 실패로 보면
+    로그인할 때마다 전체를 다시 돈다.
+    """
     rows = tuple(analyzed)
     names = {s["id"]: s.get("name", s["id"]) for s in _config("skills.yaml")["skills"]}
 
@@ -452,7 +470,7 @@ def publish(
     sync = NotionSync.from_env()
     if sync is None:
         print("\n[Notion] NOTION_TOKEN / NOTION_DATABASE_ID 가 없어 건너뜁니다", file=sys.stderr)
-        return
+        return True
 
     # 첫 화면 차트에 세울 스킬. Notion 이 막대를 상위 몇 개로 못 자르므로
     # 여기서 골라 '핵심 부족 스킬' 열에 담아 보낸다.
@@ -461,6 +479,8 @@ def publish(
     print(f"\n[Notion] 신규 {result.created} · 갱신 {result.updated} · 실패 {result.failed}")
     if featured:
         print(f"[Notion] 첫 화면 스킬 — {', '.join(featured)}")
+
+    ok = not (result.failed and not result.created and not result.updated)
 
     # push 뒤에 한다. 오늘 결과에 든 행은 push 가 모집중으로 이미 썼다.
     # 실패해도 대시보드와 강의는 갱신한다. 공고 적재는 이미 끝났고, 못 바꾼
@@ -474,6 +494,7 @@ def publish(
         )
     except Exception as exc:
         print(f"  ! 공고 현황 갱신 실패: {exc}", file=sys.stderr)
+        ok = False
     else:
         print(
             f"[Notion] 공고 현황 — 제외됨 {retired.excluded} · 마감 {retired.closed}"
@@ -484,6 +505,7 @@ def publish(
             print(f"         (마감 판정한 소스: {', '.join(sorted(complete_sources))})")
 
     publish_dashboard(rows, created=result.created, run_date=run_date)
+    return ok
 
 
 def publish_dashboard(rows: Sequence[AnalyzedPosting], *, created: int, run_date: str) -> None:
@@ -750,7 +772,7 @@ def main() -> int:
             file=sys.stderr,
         )
 
-    postings, complete_sources = collect(run_date, fetched_at)
+    postings, complete_sources, disconnected = collect(run_date, fetched_at)
     if not postings:
         print("수집된 공고가 없습니다.", file=sys.stderr)
         return 1
@@ -759,7 +781,7 @@ def main() -> int:
     print(f"[스냅샷] {snapshot.relative_to(ROOT)} — {write_snapshot(postings, snapshot)}건")
     tidy_raw_cache(run_date)
 
-    publish(
+    published = publish(
         attach_company_sizes(
             analyze(postings, reposting=_reposting(_local_sources())), today=datetime.now(KST).date()
         ),
@@ -768,6 +790,10 @@ def main() -> int:
         run_date=run_date,
     )
     collect_experiments(run_date, fetched_at)
+    if disconnected or not published:
+        # run_daily.ps1 은 종료 코드 0 인 실행이 있으면 그날은 더 돌지 않는다.
+        print("연결이 끊겨 빠진 것이 있습니다. 다음 기회에 다시 돕니다.", file=sys.stderr)
+        return 1
     return 0
 
 
